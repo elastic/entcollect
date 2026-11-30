@@ -53,7 +53,7 @@ func (p *Provider) IncrementalSync(ctx context.Context, store entcollect.Store, 
 }
 
 func (p *Provider) doSync(ctx context.Context, store entcollect.Store, pub entcollect.Publisher, log *slog.Logger, cursorKey string) error {
-	tok, err := GetToken(ctx, p.client, p.cfg.TenantID, p.cfg.Username, p.cfg.Password)
+	tok, err := getToken(ctx, p.client, p.cfg.TenantID, p.cfg.Username, p.cfg.Password, log)
 	if err != nil {
 		return fmt.Errorf("jamf: get token: %w", err)
 	}
@@ -81,12 +81,12 @@ func (p *Provider) doSync(ctx context.Context, store entcollect.Store, pub entco
 	total := 0
 	for page := 0; ; page++ {
 		if !tok.valid(p.cfg.TokenGrace) {
-			tok, err = GetToken(ctx, p.client, p.cfg.TenantID, p.cfg.Username, p.cfg.Password)
+			tok, err = getToken(ctx, p.client, p.cfg.TenantID, p.cfg.Username, p.cfg.Password, log)
 			if err != nil {
 				return fmt.Errorf("jamf: refresh token: %w", err)
 			}
 		}
-		computers, err := GetComputers(ctx, p.client, p.cfg.TenantID, tok, page, p.cfg.PageSize)
+		computers, err := getComputers(ctx, p.client, p.cfg.TenantID, tok, page, p.cfg.PageSize, log)
 		if err != nil {
 			return fmt.Errorf("jamf: get computers page %d: %w", page, err)
 		}

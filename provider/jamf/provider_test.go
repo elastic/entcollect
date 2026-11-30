@@ -7,6 +7,7 @@ package jamf_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -368,6 +369,118 @@ func TestFullSync_EarlyEmptyPage(t *testing.T) {
 	}
 }
 
+// TestFullSync_RetryTransient checks that a token or computers request
+// that fails for a reason that may be transient is retried, and that the
+// retry is logged with the request's URL.
+func TestFullSync_RetryTransient(t *testing.T) {
+	jamf.SetFastRetry(t)
+	const (
+		tokenPath     = "/api/v1/auth/token"
+		computersPath = "/api/preview/computers"
+	)
+	for _, test := range []struct {
+		name          string
+		fs            *fakeServer
+		wantTokens    int64
+		wantComputers int64
+		wantLogged    string // The path of the retried request.
+	}{
+		{name: "server_error", fs: &fakeServer{fail: []int{http.StatusServiceUnavailable}}, wantTokens: 1, wantComputers: 2, wantLogged: computersPath},
+		{name: "too_many_requests", fs: &fakeServer{fail: []int{http.StatusTooManyRequests}}, wantTokens: 1, wantComputers: 2, wantLogged: computersPath},
+		{name: "client_timeout", fs: &fakeServer{slow: 1}, wantTokens: 1, wantComputers: 2, wantLogged: computersPath},
+		{name: "token_server_error", fs: &fakeServer{tokenFail: []int{http.StatusServiceUnavailable}}, wantTokens: 2, wantComputers: 1, wantLogged: tokenPath},
+		{name: "token_too_many_requests", fs: &fakeServer{tokenFail: []int{http.StatusTooManyRequests}}, wantTokens: 2, wantComputers: 1, wantLogged: tokenPath},
+		{name: "token_client_timeout", fs: &fakeServer{tokenSlow: 1}, wantTokens: 2, wantComputers: 1, wantLogged: tokenPath},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			test.fs.computers = []jamf.Computer{{UDID: strPtr("aaa"), Name: strPtr("host-a"), IsManaged: boolPtr(true)}}
+			srv := httptest.NewTLSServer(test.fs.handler(t))
+			t.Cleanup(srv.Close)
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatalf("parse server URL: %v", err)
+			}
+			cfg := jamf.DefaultConfig()
+			cfg.TenantID = u.Host
+			cfg.Username = "user"
+			cfg.Password = "pass"
+			client := srv.Client()
+			// Long enough for a request that is answered, including a
+			// new TLS handshake, on a slow machine.
+			client.Timeout = time.Second
+			p := jamf.NewWithClient(cfg, client)
+
+			var docs int
+			pub := func(context.Context, entcollect.Document) error {
+				docs++
+				return nil
+			}
+			var logs strings.Builder
+			log := slog.New(slog.NewTextHandler(io.MultiWriter(&logs, newTestLogWriter(t)), nil))
+			err = p.FullSync(t.Context(), newMemStore(), pub, log)
+			if err != nil {
+				t.Fatalf("sync: %v", err)
+			}
+			if docs != 1 {
+				t.Errorf("got %d docs; want 1", docs)
+			}
+			if got := test.fs.tokensSeen.Load(); got != test.wantTokens {
+				t.Errorf("got %d token requests; want %d", got, test.wantTokens)
+			}
+			if got := test.fs.computersSeen.Load(); got != test.wantComputers {
+				t.Errorf("got %d computers requests; want %d", got, test.wantComputers)
+			}
+			if !strings.Contains(logs.String(), u.Host+test.wantLogged) {
+				t.Errorf("retry log does not name %s%s:\n%s", u.Host, test.wantLogged, logs.String())
+			}
+		})
+	}
+}
+
+// TestFullSync_ErrorResponse checks that the error for a non-200
+// response names the status and holds the Jamf API error in the body, or
+// else the body.
+func TestFullSync_ErrorResponse(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		fs           *fakeServer
+		want         string
+		wantAPIError bool
+	}{
+		{
+			name: "jamf_error",
+			fs: &fakeServer{
+				tokenFail: []int{http.StatusUnauthorized},
+				failBody:  `{"httpStatus":401,"errors":[{"code":"INVALID_CREDENTIALS","description":"Invalid username or password"}]}`,
+			},
+			want:         "jamf: get token: 401 Unauthorized: jamf api error: http 401: INVALID_CREDENTIALS: Invalid username or password",
+			wantAPIError: true,
+		},
+		{
+			name: "other_body",
+			fs:   &fakeServer{fail: []int{http.StatusForbidden}},
+			want: "jamf: get computers page 0: 403 Forbidden: Forbidden",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p, _, _ := newTestProvider(t, test.fs)
+			pub := func(context.Context, entcollect.Document) error { return nil }
+			log := slog.New(slog.NewTextHandler(newTestLogWriter(t), nil))
+			err := p.FullSync(t.Context(), newMemStore(), pub, log)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if err.Error() != test.want {
+				t.Errorf("got error %q; want %q", err, test.want)
+			}
+			var apiErr *jamf.APIError
+			if got := errors.As(err, &apiErr); got != test.wantAPIError {
+				t.Errorf("errors.As(err, *APIError) = %t; want %t", got, test.wantAPIError)
+			}
+		})
+	}
+}
+
 func TestFullSync_Pagination(t *testing.T) {
 	managed := boolPtr(true)
 	computers := make([]jamf.Computer, 5)
@@ -601,6 +714,18 @@ type fakeServer struct {
 	// served, if positive, limits the computers returned to the first
 	// served, while totalCount still counts them all.
 	served int
+	// fail holds the status codes of the first computers requests, and
+	// slow how many of the first computers requests are never answered:
+	// they wait until the client gives up. tokenFail and tokenSlow do the
+	// same for token requests. failBody, if set, is the body of each
+	// failed response.
+	fail          []int
+	slow          int
+	computersSeen atomic.Int64
+	tokenFail     []int
+	tokenSlow     int
+	tokensSeen    atomic.Int64
+	failBody      string
 }
 
 func (fs *fakeServer) resetRequests()      { fs.requests.Store(0) }
@@ -612,6 +737,15 @@ func (fs *fakeServer) handler(tb testing.TB) http.Handler {
 
 	mux.HandleFunc("POST /api/v1/auth/token", func(w http.ResponseWriter, r *http.Request) {
 		fs.requests.Add(1)
+		n := int(fs.tokensSeen.Add(1))
+		if n <= fs.tokenSlow {
+			<-r.Context().Done()
+			return
+		}
+		if n <= len(fs.tokenFail) {
+			fs.writeFailure(w, fs.tokenFail[n-1])
+			return
+		}
 		if fs.rawToken != "" {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, fs.rawToken)
@@ -636,6 +770,15 @@ func (fs *fakeServer) handler(tb testing.TB) http.Handler {
 		// Check that the client sent the token it was given.
 		if r.Header.Get("Authorization") != "Bearer test-token" {
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		n := int(fs.computersSeen.Add(1))
+		if n <= fs.slow {
+			<-r.Context().Done()
+			return
+		}
+		if n <= len(fs.fail) {
+			fs.writeFailure(w, fs.fail[n-1])
 			return
 		}
 		if fs.rawComputers != "" {
@@ -687,6 +830,18 @@ func (fs *fakeServer) handler(tb testing.TB) http.Handler {
 	})
 
 	return mux
+}
+
+// writeFailure writes a response with the given status code, and with
+// failBody as its body if it is set.
+func (fs *fakeServer) writeFailure(w http.ResponseWriter, code int) {
+	if fs.failBody == "" {
+		http.Error(w, http.StatusText(code), code)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = io.WriteString(w, fs.failBody)
 }
 
 // memStore is a minimal in-memory Store for testing.
