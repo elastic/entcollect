@@ -887,6 +887,9 @@ func TestFullSync_EmptiedFails(t *testing.T) {
 			cursors := make(map[string]json.RawMessage)
 			for _, k := range []string{"user", "device"} {
 				key := "ad.cursor." + k + ".when_changed"
+				if store.data[key] == nil {
+					t.Fatalf("%s not set by first sync", key)
+				}
 				cursors[key] = store.data[key]
 			}
 

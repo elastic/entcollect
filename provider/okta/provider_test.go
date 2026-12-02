@@ -465,13 +465,21 @@ func TestFullSync_OAuth2TokenRetry(t *testing.T) {
 
 // TestFullSync_EmptiedFails checks that a full sync that finds no users or
 // no devices, after a sync that found some, fails without reporting any
-// deletion, including that of an entity of the other kind.
+// deletion, including that of an entity of the other kind, and without
+// moving the cursors.
 func TestFullSync_EmptiedFails(t *testing.T) {
 	for _, kind := range []string{"users", "devices"} {
 		t.Run(kind, func(t *testing.T) {
+			then := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 			fs := &fakeOktaServer{
-				users:    []okta.User{{ID: "u1", Status: "ACTIVE"}, {ID: "u2", Status: "ACTIVE"}},
-				devices:  []okta.Device{{ID: "d1", Status: "ACTIVE"}, {ID: "d2", Status: "ACTIVE"}},
+				users: []okta.User{
+					{ID: "u1", Status: "ACTIVE", LastUpdated: then},
+					{ID: "u2", Status: "ACTIVE", LastUpdated: then},
+				},
+				devices: []okta.Device{
+					{ID: "d1", Status: "ACTIVE", LastUpdated: then},
+					{ID: "d2", Status: "ACTIVE", LastUpdated: then},
+				},
 				devUsers: map[string][]okta.User{},
 			}
 			srv := httptest.NewTLSServer(fs.handler(t))
@@ -489,13 +497,25 @@ func TestFullSync_EmptiedFails(t *testing.T) {
 			store := newMemStore()
 			collectDocs(t.Context(), t, p, store, true)
 
-			// Empty one kind, and remove one entity of the other.
+			cursors := make(map[string]json.RawMessage)
+			for _, key := range []string{"okta.cursor.user.last_sync", "okta.cursor.device.last_sync"} {
+				if store.data[key] == nil {
+					t.Fatalf("%s not set by first sync", key)
+				}
+				cursors[key] = store.data[key]
+			}
+
+			// Empty one kind, and remove one entity of the other and
+			// change the one left, so that its cursor would move.
+			later := then.Add(time.Hour)
 			if kind == "users" {
 				fs.users = nil
 				fs.devices = fs.devices[:1]
+				fs.devices[0].LastUpdated = later
 			} else {
 				fs.devices = nil
 				fs.users = fs.users[:1]
+				fs.users[0].LastUpdated = later
 			}
 			var deleted []string
 			pub := func(_ context.Context, doc entcollect.Document) error {
@@ -510,6 +530,11 @@ func TestFullSync_EmptiedFails(t *testing.T) {
 			}
 			if len(deleted) != 0 {
 				t.Errorf("deleted %v; want none", deleted)
+			}
+			for key, want := range cursors {
+				if got := store.data[key]; string(got) != string(want) {
+					t.Errorf("%s = %s after failed sync; want %s", key, got, want)
+				}
 			}
 		})
 	}

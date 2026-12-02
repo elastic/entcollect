@@ -205,6 +205,38 @@ func TestFullSync_BadComputersResponse(t *testing.T) {
 	}
 }
 
+// TestFullSync_EmptyErrorsList checks that a token or computers response
+// with an empty errors list is not treated as an error.
+func TestFullSync_EmptyErrorsList(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		token     string
+		computers string
+	}{
+		{
+			name:  "token",
+			token: `{"token":"test-token","expires":"2100-01-01T00:00:00Z","errors":[]}`,
+		},
+		{
+			name:      "computers",
+			computers: `{"totalCount":1,"results":[{"udid":"aaa","isManaged":true}],"errors":[]}`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fs := &fakeServer{
+				computers:    []jamf.Computer{{UDID: strPtr("aaa"), Name: strPtr("host-a"), IsManaged: boolPtr(true)}},
+				rawToken:     test.token,
+				rawComputers: test.computers,
+			}
+			p, _, _ := newTestProvider(t, fs)
+			docs := collectDocs(t.Context(), t, p, newMemStore(), true)
+			if len(docs) != 1 || docs[0].ID != "aaa" {
+				t.Errorf("docs = %v; want one for aaa", docs)
+			}
+		})
+	}
+}
+
 // TestFullSync_EarlyEmptyPage checks that a page with no computers before
 // totalCount computers have been read fails the sync, and that the
 // computers not read are not reported deleted.
@@ -459,6 +491,8 @@ type fakeServer struct {
 	pageSize  int
 	requests  atomic.Int64
 
+	// rawToken, if set, is the body of every token response.
+	rawToken string
 	// rawComputers, if set, is the body of every computers response.
 	rawComputers string
 	// served, if positive, limits the computers returned to the first
@@ -475,6 +509,11 @@ func (fs *fakeServer) handler(tb testing.TB) http.Handler {
 
 	mux.HandleFunc("POST /api/v1/auth/token", func(w http.ResponseWriter, r *http.Request) {
 		fs.requests.Add(1)
+		if fs.rawToken != "" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fs.rawToken)
+			return
+		}
 		tok := struct {
 			Token   string    `json:"token"`
 			Expires time.Time `json:"expires"`
@@ -491,6 +530,11 @@ func (fs *fakeServer) handler(tb testing.TB) http.Handler {
 
 	mux.HandleFunc("GET /api/preview/computers", func(w http.ResponseWriter, r *http.Request) {
 		fs.requests.Add(1)
+		// Check that the client sent the token it was given.
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		if fs.rawComputers != "" {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, fs.rawComputers)

@@ -57,7 +57,9 @@ func GetToken(ctx context.Context, client *http.Client, tenant, username, passwo
 				return err
 			}
 			if probe.Errors != nil {
-				return parseAPIError(body)
+				if err := parseAPIError(body); err != nil {
+					return err
+				}
 			}
 			return json.Unmarshal(body, &tok)
 		},
@@ -135,7 +137,9 @@ func GetComputers(ctx context.Context, client *http.Client, tenant string, tok T
 				return err
 			}
 			if computers.Errors != nil {
-				return parseAPIError(body)
+				if err := parseAPIError(body); err != nil {
+					return err
+				}
 			}
 			// Computers.TotalCount can't tell a missing totalCount
 			// from 0, so decode it again to check that it is there.
@@ -241,10 +245,15 @@ func (e *APIError) Error() string {
 	return msg + ": " + strings.Join(msgs, "; ")
 }
 
+// parseAPIError returns the API error described by body, or nil if body
+// describes none.
 func parseAPIError(body []byte) error {
 	var e APIError
 	if err := json.Unmarshal(body, &e); err != nil {
 		return fmt.Errorf("could not parse API error: %w", err)
+	}
+	if e.Status == 0 && len(e.Errors) == 0 {
+		return nil
 	}
 	return &e
 }
