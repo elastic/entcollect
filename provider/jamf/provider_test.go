@@ -205,6 +205,31 @@ func TestFullSync_BadComputersResponse(t *testing.T) {
 	}
 }
 
+// TestFullSync_LastDeviceRemoved checks that removing every device in
+// steps works: once one device is left, a sync that finds none reports it
+// deleted.
+func TestFullSync_LastDeviceRemoved(t *testing.T) {
+	managed := boolPtr(true)
+	fs := &fakeServer{
+		computers: []jamf.Computer{
+			{UDID: strPtr("aaa"), Name: strPtr("host-a"), IsManaged: managed},
+			{UDID: strPtr("bbb"), Name: strPtr("host-b"), IsManaged: managed},
+		},
+	}
+	p, _, _ := newTestProvider(t, fs)
+	store := newMemStore()
+	collectDocs(t.Context(), t, p, store, true)
+
+	fs.computers = fs.computers[:1]
+	collectDocs(t.Context(), t, p, store, true)
+
+	fs.computers = nil
+	docs := collectDocs(t.Context(), t, p, store, true)
+	if len(docs) != 1 || docs[0].ID != "aaa" || docs[0].Action != entcollect.ActionDeleted {
+		t.Errorf("docs = %v; want aaa deleted", docs)
+	}
+}
+
 // TestFullSync_EmptyErrorsList checks that a token or computers response
 // with an empty errors list is not treated as an error.
 func TestFullSync_EmptyErrorsList(t *testing.T) {

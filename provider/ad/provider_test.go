@@ -862,10 +862,11 @@ func TestFullSync_GroupCheckError(t *testing.T) {
 	}
 }
 
-// TestFullSync_EmptiedFails checks that a full sync that finds no users or
-// no devices, after a sync that found some, fails without reporting any
-// deletion, including that of an entity of the other kind.
-func TestFullSync_EmptiedFails(t *testing.T) {
+// TestFullSync_EmptiedKind checks that a full sync that finds no users or
+// no devices, after a sync that found more than one, reports them neither
+// deleted nor moves their cursor, that the other kind is still synced and
+// committed, and that the sync returns an incomplete error.
+func TestFullSync_EmptiedKind(t *testing.T) {
 	for _, kind := range []string{"users", "devices"} {
 		t.Run(kind, func(t *testing.T) {
 			entry := func(cn string) ldapEntry {
@@ -894,16 +895,25 @@ func TestFullSync_EmptiedFails(t *testing.T) {
 			}
 
 			// Empty one kind, and remove one entity of the other and
-			// change the one left, so that its cursor would move.
+			// change the one left, so that its cursor moves.
+			emptiedCursor, otherCursor := "ad.cursor.user.when_changed", "ad.cursor.device.when_changed"
+			wantDeleted := "cn=host2,dc=example,dc=com"
 			if kind == "users" {
 				fix.users = nil
 				fix.devices = fix.devices[:1]
 				fix.devices[0].attrs["whenChanged"] = []string{"20260201120000.0Z"}
 			} else {
+				emptiedCursor, otherCursor = otherCursor, emptiedCursor
+				wantDeleted = "cn=bob,dc=example,dc=com"
 				fix.devices = nil
 				fix.users = fix.users[:1]
 				fix.users[0].attrs["whenChanged"] = []string{"20260201120000.0Z"}
 			}
+			// Give the emptied kind only the shared cursor that earlier
+			// versions wrote, which the failed sync must keep.
+			const sharedCursor = "ad.cursor.when_changed"
+			store.data[sharedCursor] = store.data[emptiedCursor]
+			delete(store.data, emptiedCursor)
 			var deleted []string
 			pub := func(_ context.Context, doc entcollect.Document) error {
 				if doc.Action == entcollect.ActionDeleted {
@@ -911,17 +921,32 @@ func TestFullSync_EmptiedFails(t *testing.T) {
 				}
 				return nil
 			}
-			err := p.FullSync(t.Context(), store, pub, slog.New(slog.NewTextHandler(&testLogWriter{t}, nil)))
+			// Commit only on success or an incomplete sync, as the
+			// adapter does.
+			buf := entcollect.NewBuffer(store)
+			err := p.FullSync(t.Context(), buf, pub, slog.New(slog.NewTextHandler(&testLogWriter{t}, nil)))
+			if err == nil || errors.As(err, new(*entcollect.IncompleteError)) {
+				if err := buf.Commit(); err != nil {
+					t.Fatalf("commit: %v", err)
+				}
+			}
+			if !errors.As(err, new(*entcollect.IncompleteError)) {
+				t.Errorf("FullSync error = %v; want *entcollect.IncompleteError", err)
+			}
 			if !errors.Is(err, idset.ErrEmptied) {
 				t.Errorf("FullSync error = %v; want %v", err, idset.ErrEmptied)
 			}
-			if len(deleted) != 0 {
-				t.Errorf("deleted %v; want none", deleted)
+			if len(deleted) != 1 || deleted[0] != wantDeleted {
+				t.Errorf("deleted %v; want [%s]", deleted, wantDeleted)
 			}
-			for key, want := range cursors {
-				if got := store.data[key]; !bytes.Equal(got, want) {
-					t.Errorf("%s = %s after failed sync; want %s", key, got, want)
-				}
+			if got := store.data[emptiedCursor]; got != nil {
+				t.Errorf("%s = %s after the sync; want it unset", emptiedCursor, got)
+			}
+			if got, want := store.data[sharedCursor], cursors[emptiedCursor]; !bytes.Equal(got, want) {
+				t.Errorf("%s = %s after the sync; want %s", sharedCursor, got, want)
+			}
+			if got, old := store.data[otherCursor], cursors[otherCursor]; bytes.Equal(got, old) {
+				t.Errorf("%s = %s after the sync; want it moved", otherCursor, got)
 			}
 		})
 	}

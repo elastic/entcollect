@@ -127,17 +127,17 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 		sets = append(sets, kindSet{"groups", entcollect.KindGroup, "group.id", groups, true, "group", wc})
 	}
 
-	// Check every kind before reporting any deletions, so that a kind that
-	// came back empty stops them all.
+	// A kind that came back empty reports no deletions and keeps its
+	// previous state, but does not hold back the other kinds, which are
+	// listed by separate searches.
+	var emptied []error
 	for _, k := range sets {
-		if k.emptiable {
-			continue
+		if !k.emptiable {
+			if err := k.ids.CheckNotEmptied(); err != nil {
+				emptied = append(emptied, fmt.Errorf("ad: %s: %w", k.name, err))
+				continue
+			}
 		}
-		if err := k.ids.CheckNotEmptied(); err != nil {
-			return fmt.Errorf("ad: %s: %w", k.name, err)
-		}
-	}
-	for _, k := range sets {
 		if err := p.emitDeletions(ctx, pub, k.ids, k.kind, k.idField, now); err != nil {
 			return err
 		}
@@ -147,6 +147,12 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 		if err := setCursor(store, k.cursor, k.wc); err != nil {
 			return err
 		}
+	}
+	if len(emptied) != 0 {
+		// The emptied kind's state is untouched, so the store is
+		// consistent and the other kinds' changes can be committed. It
+		// may still need the shared cursor, so that is kept.
+		return &entcollect.IncompleteError{Err: errors.Join(emptied...)}
 	}
 	// Every kind now has its own cursor, or none if it has no entities.
 	if err := store.Delete(keyCursorWhenChanged); err != nil {

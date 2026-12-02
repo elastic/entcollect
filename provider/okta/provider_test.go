@@ -463,11 +463,11 @@ func TestFullSync_OAuth2TokenRetry(t *testing.T) {
 	}
 }
 
-// TestFullSync_EmptiedFails checks that a full sync that finds no users or
-// no devices, after a sync that found some, fails without reporting any
-// deletion, including that of an entity of the other kind, and without
-// moving the cursors.
-func TestFullSync_EmptiedFails(t *testing.T) {
+// TestFullSync_EmptiedKind checks that a full sync that finds no users or
+// no devices, after a sync that found more than one, reports them neither
+// deleted nor moves their cursor, that the other kind is still synced and
+// committed, and that the sync returns an incomplete error.
+func TestFullSync_EmptiedKind(t *testing.T) {
 	for _, kind := range []string{"users", "devices"} {
 		t.Run(kind, func(t *testing.T) {
 			then := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -506,13 +506,17 @@ func TestFullSync_EmptiedFails(t *testing.T) {
 			}
 
 			// Empty one kind, and remove one entity of the other and
-			// change the one left, so that its cursor would move.
+			// change the one left, so that its cursor moves.
 			later := then.Add(time.Hour)
+			emptiedCursor, otherCursor := "okta.cursor.user.last_sync", "okta.cursor.device.last_sync"
+			wantDeleted := "d2"
 			if kind == "users" {
 				fs.users = nil
 				fs.devices = fs.devices[:1]
 				fs.devices[0].LastUpdated = later
 			} else {
+				emptiedCursor, otherCursor = otherCursor, emptiedCursor
+				wantDeleted = "u2"
 				fs.devices = nil
 				fs.users = fs.users[:1]
 				fs.users[0].LastUpdated = later
@@ -524,17 +528,29 @@ func TestFullSync_EmptiedFails(t *testing.T) {
 				}
 				return nil
 			}
-			err = p.FullSync(t.Context(), store, pub, slog.New(slog.DiscardHandler))
+			// Commit only on success or an incomplete sync, as the
+			// adapter does.
+			buf := entcollect.NewBuffer(store)
+			err = p.FullSync(t.Context(), buf, pub, slog.New(slog.DiscardHandler))
+			if err == nil || errors.As(err, new(*entcollect.IncompleteError)) {
+				if err := buf.Commit(); err != nil {
+					t.Fatalf("commit: %v", err)
+				}
+			}
+			if !errors.As(err, new(*entcollect.IncompleteError)) {
+				t.Errorf("FullSync error = %v; want *entcollect.IncompleteError", err)
+			}
 			if !errors.Is(err, idset.ErrEmptied) {
 				t.Errorf("FullSync error = %v; want %v", err, idset.ErrEmptied)
 			}
-			if len(deleted) != 0 {
-				t.Errorf("deleted %v; want none", deleted)
+			if len(deleted) != 1 || deleted[0] != wantDeleted {
+				t.Errorf("deleted %v; want [%s]", deleted, wantDeleted)
 			}
-			for key, want := range cursors {
-				if got := store.data[key]; string(got) != string(want) {
-					t.Errorf("%s = %s after failed sync; want %s", key, got, want)
-				}
+			if got, want := store.data[emptiedCursor], cursors[emptiedCursor]; string(got) != string(want) {
+				t.Errorf("%s = %s after the sync; want %s", emptiedCursor, got, want)
+			}
+			if got, old := store.data[otherCursor], cursors[otherCursor]; string(got) == string(old) {
+				t.Errorf("%s = %s after the sync; want it moved", otherCursor, got)
 			}
 		})
 	}

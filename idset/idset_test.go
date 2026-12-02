@@ -119,6 +119,7 @@ func TestCheckNotEmptied(t *testing.T) {
 		{name: "some_left", prev: []string{"a", "b"}, curr: []string{"a"}},
 		{name: "all_replaced", prev: []string{"a", "b"}, curr: []string{"c"}},
 		{name: "emptied", prev: []string{"a", "b"}, curr: nil, wantEmptied: true},
+		{name: "one_emptied", prev: []string{"a"}, curr: nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store := newTestStore()

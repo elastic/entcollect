@@ -220,62 +220,56 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 
 	}
 
-	// Check every kind before reporting any deletions, so that a kind that
-	// came back empty stops them all.
+	// A kind that came back empty reports no deletions and keeps its
+	// previous state, but does not hold back the other kind, which is
+	// listed by separate requests.
+	var emptied []error
 	for _, k := range []struct {
-		name string
-		ids  *idset.Set
-	}{{"users", users}, {"devices", devices}} {
+		name    string // Singular, for messages.
+		kind    entcollect.EntityKind
+		idField string
+		ids     *idset.Set
+		cursor  string
+		latest  time.Time
+	}{
+		{"user", entcollect.KindUser, "user.id", users, keyCursorUserLastSync, latestUser},
+		{"device", entcollect.KindDevice, "device.id", devices, keyCursorDeviceLastSync, latestDevice},
+	} {
 		if k.ids == nil {
 			continue
 		}
 		if err := k.ids.CheckNotEmptied(); err != nil {
-			return fmt.Errorf("okta: %s: %w", k.name, err)
+			emptied = append(emptied, fmt.Errorf("okta: %ss: %w", k.name, err))
+			continue
 		}
-	}
-
-	if users != nil {
-		for _, id := range users.Missing() {
+		for _, id := range k.ids.Missing() {
 			if err := pub(ctx, entcollect.Document{
 				ID:        id,
-				Kind:      entcollect.KindUser,
+				Kind:      k.kind,
 				Action:    entcollect.ActionDeleted,
 				Timestamp: now,
-				Fields:    map[string]any{"user.id": id},
+				Fields:    map[string]any{k.idField: id},
 			}); err != nil {
-				return fmt.Errorf("okta: publish user deletion: %w", err)
+				return fmt.Errorf("okta: publish %s deletion: %w", k.name, err)
 			}
 		}
-		if err := users.Save(store); err != nil {
-			return fmt.Errorf("okta: save users idset: %w", err)
+		if err := k.ids.Save(store); err != nil {
+			return fmt.Errorf("okta: save %ss idset: %w", k.name, err)
 		}
-		if !latestUser.IsZero() {
-			if err := store.Set(keyCursorUserLastSync, latestUser); err != nil {
-				return fmt.Errorf("okta: set user cursor: %w", err)
+		if !k.latest.IsZero() {
+			if err := store.Set(k.cursor, k.latest); err != nil {
+				return fmt.Errorf("okta: set %s cursor: %w", k.name, err)
 			}
 		}
 	}
-
-	if devices != nil {
-		for _, id := range devices.Missing() {
-			if err := pub(ctx, entcollect.Document{
-				ID:        id,
-				Kind:      entcollect.KindDevice,
-				Action:    entcollect.ActionDeleted,
-				Timestamp: now,
-				Fields:    map[string]any{"device.id": id},
-			}); err != nil {
-				return fmt.Errorf("okta: publish device deletion: %w", err)
-			}
+	if len(emptied) != 0 {
+		// The emptied kind's state is untouched, so the store is
+		// consistent and the other kind's changes can be committed.
+		var ie *entcollect.IncompleteError
+		if errors.As(skipped.err(), &ie) {
+			emptied = append(emptied, ie.Err)
 		}
-		if err := devices.Save(store); err != nil {
-			return fmt.Errorf("okta: save devices idset: %w", err)
-		}
-		if !latestDevice.IsZero() {
-			if err := store.Set(keyCursorDeviceLastSync, latestDevice); err != nil {
-				return fmt.Errorf("okta: set device cursor: %w", err)
-			}
-		}
+		return &entcollect.IncompleteError{Err: errors.Join(emptied...)}
 	}
 
 	return skipped.err()
