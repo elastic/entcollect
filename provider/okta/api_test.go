@@ -352,6 +352,42 @@ func TestRateLimiterWaitNotRetried(t *testing.T) {
 	}
 }
 
+func TestNext(t *testing.T) {
+	const (
+		self = `<https://x/api/v1/users?limit=2>; rel="self"`
+		next = `<https://x/api/v1/users?after=abc&limit=2>; rel="next"`
+	)
+	for _, test := range []struct {
+		name  string
+		links []string
+		want  string // Encoded query; empty for io.EOF.
+	}{
+		{name: "separate", links: []string{self, next}, want: "after=abc&limit=2"},
+		{name: "folded", links: []string{self + ", " + next}, want: "after=abc&limit=2"},
+		{name: "folded_next_first", links: []string{next + ", " + self}, want: "after=abc&limit=2"},
+		{name: "unquoted", links: []string{`<https://x/api/v1/users?after=abc>; rel=next`}, want: "after=abc"},
+		{name: "rel_list", links: []string{`<https://x/api/v1/users?after=abc>; rel="next last"`}, want: "after=abc"},
+		{name: "upper_case", links: []string{`<https://x/api/v1/users?after=abc>; REL="Next"`}, want: "after=abc"},
+		{name: "comma_in_url", links: []string{`<https://x/api/v1/users?after=a,b>; rel="next"`}, want: "after=a%2Cb"},
+		{name: "last_page", links: []string{self}},
+		{name: "no_header"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := http.Header{"Link": test.links}
+			got, err := Next(h)
+			if test.want == "" {
+				if !errors.Is(err, io.EOF) {
+					t.Errorf("Next(%q) = %v, %v; want io.EOF", test.links, got, err)
+				}
+				return
+			}
+			if err != nil || got.Encode() != test.want {
+				t.Errorf("Next(%q) = %v, %v; want %s", test.links, got.Encode(), err, test.want)
+			}
+		})
+	}
+}
+
 // setFastRetry shortens the retry delays for the duration of the test.
 func setFastRetry(t *testing.T) {
 	old := retryPolicy

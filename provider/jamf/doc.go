@@ -18,5 +18,7 @@
 //     beats entity-analytics-jamf provider, which did not detect inventory
 //     absences as deletions. A sync that finds no devices after one that
 //     found some fails instead (see [idset.Set.CheckNotEmptied]), as does
-//     a page with no devices before totalCount devices have been read.
+//     a page with no devices before totalCount devices have been read, a
+//     totalCount that changes between pages, and a listing with fewer
+//     distinct records than totalCount.
 package jamf

@@ -72,6 +72,11 @@ type Computers struct {
 	TotalCount int        `json:"totalCount"`
 	Results    []Computer `json:"results"`
 	Errors     any        `json:"errors,omitempty"`
+
+	// recordIDs holds the Jamf record id of each result, or "" if it
+	// has none. It is kept out of Computer so that documents do not
+	// gain a field.
+	recordIDs []string
 }
 
 // Computer holds the details of a Jamf-managed device.
@@ -144,15 +149,23 @@ func GetComputers(ctx context.Context, client *http.Client, tenant string, tok T
 			// Computers.TotalCount can't tell a missing totalCount
 			// from 0, so decode it again to check that it is there.
 			// Without it, paging would stop after this page and
-			// later devices would be reported deleted.
+			// later devices would be reported deleted. The record
+			// ids are collected at the same time.
 			var probe struct {
 				TotalCount *int `json:"totalCount"`
+				Results    []struct {
+					ID string `json:"id"`
+				} `json:"results"`
 			}
 			if err := json.Unmarshal(body, &probe); err != nil {
 				return err
 			}
 			if probe.TotalCount == nil {
 				return errors.New("computers response has no totalCount")
+			}
+			computers.recordIDs = make([]string, len(probe.Results))
+			for i, r := range probe.Results {
+				computers.recordIDs[i] = r.ID
 			}
 			return nil
 		},

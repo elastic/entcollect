@@ -237,6 +237,81 @@ func TestFullSync_EmptyErrorsList(t *testing.T) {
 	}
 }
 
+// TestFullSync_UnstablePaging checks that a listing in which the count
+// changes between pages, or in which paging returns one record twice and
+// skips another, fails the sync without reporting any deletion, and that
+// two records sharing a UDID are not mistaken for a paging duplicate.
+func TestFullSync_UnstablePaging(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		pages   []string
+		wantErr string // Empty if the sync should succeed.
+	}{
+		{
+			name: "duplicate",
+			pages: []string{
+				`{"totalCount":4,"results":[{"id":"1","udid":"a","isManaged":true},{"id":"2","udid":"b","isManaged":true}]}`,
+				`{"totalCount":4,"results":[{"id":"2","udid":"b","isManaged":true},{"id":"4","udid":"d","isManaged":true}]}`,
+			},
+			wantErr: "read 3 distinct computers of 4",
+		},
+		{
+			name: "duplicate_without_id",
+			pages: []string{
+				`{"totalCount":4,"results":[{"udid":"a","isManaged":true},{"udid":"b","isManaged":true}]}`,
+				`{"totalCount":4,"results":[{"udid":"b","isManaged":true},{"udid":"d","isManaged":true}]}`,
+			},
+			wantErr: "read 3 distinct computers of 4",
+		},
+		{
+			name: "count_changed",
+			pages: []string{
+				`{"totalCount":4,"results":[{"id":"1","udid":"a","isManaged":true},{"id":"2","udid":"b","isManaged":true}]}`,
+				`{"totalCount":3,"results":[{"id":"4","udid":"d","isManaged":true}]}`,
+			},
+			wantErr: "computer count changed from 4 to 3",
+		},
+		{
+			name: "shared_udid",
+			pages: []string{
+				`{"totalCount":5,"results":[{"id":"1","udid":"a","isManaged":true},{"id":"2","udid":"b","isManaged":true}]}`,
+				`{"totalCount":5,"results":[{"id":"3","udid":"c","isManaged":true},{"id":"4","udid":"d","isManaged":true}]}`,
+				`{"totalCount":5,"results":[{"id":"5","udid":"d","isManaged":true}]}`,
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			managed := boolPtr(true)
+			fs := &fakeServer{pageSize: 2}
+			for _, id := range []string{"a", "b", "c", "d"} {
+				fs.computers = append(fs.computers, jamf.Computer{UDID: strPtr(id), Name: strPtr("host-" + id), IsManaged: managed})
+			}
+			p, _, _ := newTestProvider(t, fs)
+			store := newMemStore()
+			collectDocs(t.Context(), t, p, store, true)
+
+			fs.rawPages = test.pages
+			var deleted []string
+			pub := func(_ context.Context, doc entcollect.Document) error {
+				if doc.Action == entcollect.ActionDeleted {
+					deleted = append(deleted, doc.ID)
+				}
+				return nil
+			}
+			err := p.FullSync(t.Context(), store, pub, slog.New(slog.NewTextHandler(newTestLogWriter(t), nil)))
+			switch {
+			case test.wantErr == "" && err != nil:
+				t.Errorf("FullSync error = %v; want nil", err)
+			case test.wantErr != "" && (err == nil || !strings.Contains(err.Error(), test.wantErr)):
+				t.Errorf("FullSync error = %v; want one containing %q", err, test.wantErr)
+			}
+			if len(deleted) != 0 {
+				t.Errorf("deleted %v; want none", deleted)
+			}
+		})
+	}
+}
+
 // TestFullSync_EarlyEmptyPage checks that a page with no computers before
 // totalCount computers have been read fails the sync, and that the
 // computers not read are not reported deleted.
@@ -495,6 +570,9 @@ type fakeServer struct {
 	rawToken string
 	// rawComputers, if set, is the body of every computers response.
 	rawComputers string
+	// rawPages, if set, holds the body of the computers response for each
+	// page.
+	rawPages []string
 	// served, if positive, limits the computers returned to the first
 	// served, while totalCount still counts them all.
 	served int
@@ -538,6 +616,17 @@ func (fs *fakeServer) handler(tb testing.TB) http.Handler {
 		if fs.rawComputers != "" {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, fs.rawComputers)
+			return
+		}
+		if fs.rawPages != nil {
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			if page >= len(fs.rawPages) {
+				tb.Errorf("request for page %d of %d", page, len(fs.rawPages))
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fs.rawPages[page])
 			return
 		}
 		all := fs.computers
