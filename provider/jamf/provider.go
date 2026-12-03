@@ -64,6 +64,20 @@ func (p *Provider) doSync(ctx context.Context, store entcollect.Store, pub entco
 	}
 
 	now := time.Now().UTC()
+	// The computers endpoint pages by offset, sorted by name by default.
+	// A computer can be skipped when the inventory changes between pages,
+	// or when computers with the same name come back in a different order
+	// on each request, and a skipped computer would be reported deleted.
+	// The sync fails if the count changes between pages, or if fewer
+	// distinct records are read than the count. Records are told apart by
+	// their Jamf record id, since two records can share a UDID. A change
+	// that leaves the count the same, such as one computer added and
+	// another removed between two pages, can still skip a computer.
+	var (
+		seen    = make(map[string]struct{})
+		unkeyed int // Records with neither a record id nor a UDID.
+		count   int
+	)
 	total := 0
 	for page := 0; ; page++ {
 		if !tok.valid(p.cfg.TokenGrace) {
@@ -76,8 +90,21 @@ func (p *Provider) doSync(ctx context.Context, store entcollect.Store, pub entco
 		if err != nil {
 			return fmt.Errorf("jamf: get computers page %d: %w", page, err)
 		}
+		if page == 0 {
+			count = computers.TotalCount
+		} else if computers.TotalCount != count {
+			return fmt.Errorf("jamf: get computers page %d: computer count changed from %d to %d during the sync", page, count, computers.TotalCount)
+		}
 
-		for _, c := range computers.Results {
+		for i, c := range computers.Results {
+			switch {
+			case computers.recordIDs[i] != "":
+				seen["id:"+computers.recordIDs[i]] = struct{}{}
+			case c.UDID != nil:
+				seen["udid:"+*c.UDID] = struct{}{}
+			default:
+				unkeyed++
+			}
 			if c.UDID == nil {
 				log.Warn("skipping computer with missing UDID", "name", ptrStr(c.Name))
 				continue
@@ -97,11 +124,21 @@ func (p *Provider) doSync(ctx context.Context, store entcollect.Store, pub entco
 		}
 
 		total += len(computers.Results)
+		if len(computers.Results) == 0 && total < computers.TotalCount {
+			// Stopping here would report the devices not read as deleted.
+			return fmt.Errorf("jamf: get computers page %d: no computers after %d of %d", page, total, computers.TotalCount)
+		}
 		if len(computers.Results) == 0 || total >= computers.TotalCount {
 			break
 		}
 	}
+	if n := len(seen) + unkeyed; n < count {
+		return fmt.Errorf("jamf: read %d distinct computers of %d; paging skipped some", n, count)
+	}
 
+	if err := ids.CheckNotEmptied(); err != nil {
+		return fmt.Errorf("jamf: devices: %w", err)
+	}
 	for _, udid := range ids.Missing() {
 		if err := pub(ctx, entcollect.Document{
 			ID:        udid,

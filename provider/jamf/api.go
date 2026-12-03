@@ -57,7 +57,9 @@ func GetToken(ctx context.Context, client *http.Client, tenant, username, passwo
 				return err
 			}
 			if probe.Errors != nil {
-				return parseAPIError(body)
+				if err := parseAPIError(body); err != nil {
+					return err
+				}
 			}
 			return json.Unmarshal(body, &tok)
 		},
@@ -70,6 +72,11 @@ type Computers struct {
 	TotalCount int        `json:"totalCount"`
 	Results    []Computer `json:"results"`
 	Errors     any        `json:"errors,omitempty"`
+
+	// recordIDs holds the Jamf record id of each result, or "" if it
+	// has none. It is kept out of Computer so that documents do not
+	// gain a field.
+	recordIDs []string
 }
 
 // Computer holds the details of a Jamf-managed device.
@@ -135,7 +142,30 @@ func GetComputers(ctx context.Context, client *http.Client, tenant string, tok T
 				return err
 			}
 			if computers.Errors != nil {
-				return parseAPIError(body)
+				if err := parseAPIError(body); err != nil {
+					return err
+				}
+			}
+			// Computers.TotalCount can't tell a missing totalCount
+			// from 0, so decode it again to check that it is there.
+			// Without it, paging would stop after this page and
+			// later devices would be reported deleted. The record
+			// ids are collected at the same time.
+			var probe struct {
+				TotalCount *int `json:"totalCount"`
+				Results    []struct {
+					ID string `json:"id"`
+				} `json:"results"`
+			}
+			if err := json.Unmarshal(body, &probe); err != nil {
+				return err
+			}
+			if probe.TotalCount == nil {
+				return errors.New("computers response has no totalCount")
+			}
+			computers.recordIDs = make([]string, len(probe.Results))
+			for i, r := range probe.Results {
+				computers.recordIDs[i] = r.ID
 			}
 			return nil
 		},
@@ -214,22 +244,28 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string {
+	msg := "jamf api error"
+	if e.Status != 0 {
+		msg += fmt.Sprintf(": http %d", e.Status)
+	}
 	if len(e.Errors) == 0 {
-		return fmt.Sprintf("jamf api error: http %d", e.Status)
+		return msg
 	}
 	msgs := make([]string, len(e.Errors))
 	for i, d := range e.Errors {
 		msgs[i] = d.Code + ": " + d.Description
 	}
-	return fmt.Sprintf("jamf api error: http %d: %s", e.Status, strings.Join(msgs, "; "))
+	return msg + ": " + strings.Join(msgs, "; ")
 }
 
+// parseAPIError returns the API error described by body, or nil if body
+// describes none.
 func parseAPIError(body []byte) error {
 	var e APIError
 	if err := json.Unmarshal(body, &e); err != nil {
 		return fmt.Errorf("could not parse API error: %w", err)
 	}
-	if e.Status == 0 {
+	if e.Status == 0 && len(e.Errors) == 0 {
 		return nil
 	}
 	return &e

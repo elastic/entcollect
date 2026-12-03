@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -502,29 +503,52 @@ func recoverError(msg []byte) error {
 
 // Next returns the next URL query for a pagination sequence. If no further
 // page is available, Next returns io.EOF.
+//
+// A Link header value may hold several comma-separated links, as it does
+// when a proxy folds Okta's separate self and next headers into one.
+// Quoted parameter values that contain '<', ';' or ',' are not supported.
 func Next(h http.Header) (url.Values, error) {
-	for _, v := range h.Values("link") {
-		f := strings.Split(v, ";")
-		if len(f) == 1 {
-			continue
-		}
-		for _, p := range f[1:] {
-			_, rel, ok := strings.Cut(p, "rel")
+	for _, link := range h.Values("link") {
+		_, v, ok := strings.Cut(link, "<")
+		for ok {
+			var target, params string
+			target, v, ok = strings.Cut(v, ">")
 			if !ok {
+				break
+			}
+			// The link's parameters run up to the next link, if any.
+			params, v, ok = strings.Cut(v, "<")
+			if !isNext(params) {
 				continue
 			}
-			_, rel, ok = strings.Cut(rel, "=")
-			if !ok {
-				continue
+			u, err := url.Parse(strings.TrimSpace(target))
+			if err != nil {
+				return nil, err
 			}
-			if strings.HasPrefix(strings.TrimSpace(rel), `"next"`) {
-				u, err := url.Parse(strings.TrimFunc(f[0], func(r rune) bool { return r == '<' || r == '>' || r == ' ' }))
-				if err != nil {
-					return nil, err
-				}
-				return u.Query(), nil
-			}
+			return u.Query(), nil
 		}
 	}
 	return nil, io.EOF
 }
+
+// isNext reports whether the parameters of a Link header link include
+// rel="next". Relation types are compared without regard to case, as
+// RFC 8288 requires.
+func isNext(params string) bool {
+	for p := range strings.SplitSeq(params, ";") {
+		name, val, ok := strings.Cut(p, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(name), "rel") {
+			continue
+		}
+		// The last parameter of a link that another link follows ends
+		// with the comma that separates them.
+		val = strings.TrimSuffix(strings.TrimSpace(val), ",")
+		val = strings.Trim(strings.TrimSpace(val), `"`)
+		if slices.ContainsFunc(strings.Fields(val), isNextRel) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNextRel(rel string) bool { return strings.EqualFold(rel, "next") }

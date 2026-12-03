@@ -27,6 +27,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 
 	"github.com/elastic/entcollect"
+	"github.com/elastic/entcollect/idset"
 	"github.com/elastic/entcollect/provider/okta"
 )
 
@@ -457,6 +458,99 @@ func TestFullSync_OAuth2TokenRetry(t *testing.T) {
 			}
 			if got := fs.tokenRequests.Load(); got != test.wantRequests {
 				t.Errorf("got %d token requests; want %d", got, test.wantRequests)
+			}
+		})
+	}
+}
+
+// TestFullSync_EmptiedKind checks that a full sync that finds no users or
+// no devices, after a sync that found more than one, reports them neither
+// deleted nor moves their cursor, that the other kind is still synced and
+// committed, and that the sync returns an incomplete error.
+func TestFullSync_EmptiedKind(t *testing.T) {
+	for _, kind := range []string{"users", "devices"} {
+		t.Run(kind, func(t *testing.T) {
+			then := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+			fs := &fakeOktaServer{
+				users: []okta.User{
+					{ID: "u1", Status: "ACTIVE", LastUpdated: then},
+					{ID: "u2", Status: "ACTIVE", LastUpdated: then},
+				},
+				devices: []okta.Device{
+					{ID: "d1", Status: "ACTIVE", LastUpdated: then},
+					{ID: "d2", Status: "ACTIVE", LastUpdated: then},
+				},
+				devUsers: map[string][]okta.User{},
+			}
+			srv := httptest.NewTLSServer(fs.handler(t))
+			t.Cleanup(srv.Close)
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatalf("parse server URL: %v", err)
+			}
+			cfg := okta.DefaultConfig()
+			cfg.Domain = u.Host
+			cfg.Token = "test-token"
+			cfg.LimitFixed = intPtr(1000)
+			cfg.Dataset = "all"
+			p := okta.NewWithClient(cfg, srv.Client())
+			store := newMemStore()
+			collectDocs(t.Context(), t, p, store, true)
+
+			cursors := make(map[string]json.RawMessage)
+			for _, key := range []string{"okta.cursor.user.last_sync", "okta.cursor.device.last_sync"} {
+				if store.data[key] == nil {
+					t.Fatalf("%s not set by first sync", key)
+				}
+				cursors[key] = store.data[key]
+			}
+
+			// Empty one kind, and remove one entity of the other and
+			// change the one left, so that its cursor moves.
+			later := then.Add(time.Hour)
+			emptiedCursor, otherCursor := "okta.cursor.user.last_sync", "okta.cursor.device.last_sync"
+			wantDeleted := "d2"
+			if kind == "users" {
+				fs.users = nil
+				fs.devices = fs.devices[:1]
+				fs.devices[0].LastUpdated = later
+			} else {
+				emptiedCursor, otherCursor = otherCursor, emptiedCursor
+				wantDeleted = "u2"
+				fs.devices = nil
+				fs.users = fs.users[:1]
+				fs.users[0].LastUpdated = later
+			}
+			var deleted []string
+			pub := func(_ context.Context, doc entcollect.Document) error {
+				if doc.Action == entcollect.ActionDeleted {
+					deleted = append(deleted, doc.ID)
+				}
+				return nil
+			}
+			// Commit only on success or an incomplete sync, as the
+			// adapter does.
+			buf := entcollect.NewBuffer(store)
+			err = p.FullSync(t.Context(), buf, pub, slog.New(slog.DiscardHandler))
+			if err == nil || errors.As(err, new(*entcollect.IncompleteError)) {
+				if err := buf.Commit(); err != nil {
+					t.Fatalf("commit: %v", err)
+				}
+			}
+			if !errors.As(err, new(*entcollect.IncompleteError)) {
+				t.Errorf("FullSync error = %v; want *entcollect.IncompleteError", err)
+			}
+			if !errors.Is(err, idset.ErrEmptied) {
+				t.Errorf("FullSync error = %v; want %v", err, idset.ErrEmptied)
+			}
+			if len(deleted) != 1 || deleted[0] != wantDeleted {
+				t.Errorf("deleted %v; want [%s]", deleted, wantDeleted)
+			}
+			if got, want := store.data[emptiedCursor], cursors[emptiedCursor]; string(got) != string(want) {
+				t.Errorf("%s = %s after the sync; want %s", emptiedCursor, got, want)
+			}
+			if got, old := store.data[otherCursor], cursors[otherCursor]; string(got) == string(old) {
+				t.Errorf("%s = %s after the sync; want it moved", otherCursor, got)
 			}
 		})
 	}
