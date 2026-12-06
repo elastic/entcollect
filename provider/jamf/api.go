@@ -116,9 +116,9 @@ type Location struct {
 
 // getComputers returns one page of computers from the Jamf Pro preview API.
 // page is zero-indexed. If pageSize is zero, the page-size parameter is
-// omitted and the server's default page size is used.
-// Retried requests are logged to log.
-func getComputers(ctx context.Context, client *http.Client, tenant string, tok Token, page, pageSize int, log *slog.Logger) (Computers, error) {
+// omitted and the server's default page size is used. The token for each
+// attempt is obtained from token. Retried requests are logged to log.
+func getComputers(ctx context.Context, client *http.Client, tenant string, token func(context.Context) (Token, error), page, pageSize int, log *slog.Logger) (Computers, error) {
 	q := url.Values{"page": {strconv.Itoa(page)}}
 	if pageSize > 0 {
 		q.Set("page-size", strconv.Itoa(pageSize))
@@ -128,6 +128,10 @@ func getComputers(ctx context.Context, client *http.Client, tenant string, tok T
 	var computers Computers
 	err := doWithRetry(ctx, client, log.With("url", u.String()),
 		func(ctx context.Context) (*http.Request, error) {
+			tok, err := token(ctx)
+			if err != nil {
+				return nil, err
+			}
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 			if err != nil {
 				return nil, err

@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -437,6 +438,46 @@ func TestFullSync_RetryTransient(t *testing.T) {
 	}
 }
 
+// TestFullSync_TokenExpiresDuringRetry checks that a computers request
+// that is retried after its token has expired is sent with a new token.
+func TestFullSync_TokenExpiresDuringRetry(t *testing.T) {
+	jamf.SetFastRetry(t)
+	// The first computers request is not answered until the client
+	// times out after two seconds, by which time the first token has
+	// expired. Each margin of a second leaves time for a new TLS
+	// handshake on a slow machine.
+	fs := &fakeServer{
+		computers: []jamf.Computer{{UDID: strPtr("aaa"), Name: strPtr("host-a"), IsManaged: boolPtr(true)}},
+		slow:      1,
+		tokenTTL:  time.Second,
+	}
+	srv := httptest.NewTLSServer(fs.handler(t))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse server URL: %v", err)
+	}
+	cfg := jamf.DefaultConfig()
+	cfg.TenantID = u.Host
+	cfg.Username = "user"
+	cfg.Password = "pass"
+	cfg.TokenGrace = 0
+	client := srv.Client()
+	client.Timeout = 2 * time.Second
+	p := jamf.NewWithClient(cfg, client)
+
+	docs := collectDocs(t.Context(), t, p, newMemStore(), true)
+	if len(docs) != 1 {
+		t.Errorf("got %d docs; want 1", len(docs))
+	}
+	if got := fs.tokensSeen.Load(); got != 2 {
+		t.Errorf("got %d token requests; want 2", got)
+	}
+	if got := fs.computersSeen.Load(); got != 2 {
+		t.Errorf("got %d computers requests; want 2", got)
+	}
+}
+
 // TestFullSync_ErrorResponse checks that the error for a non-200
 // response names the status and holds the Jamf API error in the body, or
 // else the body.
@@ -726,6 +767,13 @@ type fakeServer struct {
 	tokenSlow     int
 	tokensSeen    atomic.Int64
 	failBody      string
+
+	// tokenTTL, if set, is how long each token lasts. Tokens are then
+	// numbered, and a request with an expired token gets a 401 response,
+	// as from Jamf. Otherwise every token is test-token and lasts 30
+	// minutes.
+	tokenTTL time.Duration
+	expiry   sync.Map // Token to its expiry time, when tokenTTL is set.
 }
 
 func (fs *fakeServer) resetRequests()      { fs.requests.Store(0) }
@@ -758,6 +806,11 @@ func (fs *fakeServer) handler(tb testing.TB) http.Handler {
 			Token:   "test-token",
 			Expires: time.Now().Add(30 * time.Minute),
 		}
+		if fs.tokenTTL > 0 {
+			tok.Token = fmt.Sprintf("test-token-%d", n)
+			tok.Expires = time.Now().Add(fs.tokenTTL)
+			fs.expiry.Store(tok.Token, tok.Expires)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		err := json.NewEncoder(w).Encode(tok)
 		if err != nil {
@@ -767,8 +820,8 @@ func (fs *fakeServer) handler(tb testing.TB) http.Handler {
 
 	mux.HandleFunc("GET /api/preview/computers", func(w http.ResponseWriter, r *http.Request) {
 		fs.requests.Add(1)
-		// Check that the client sent the token it was given.
-		if r.Header.Get("Authorization") != "Bearer test-token" {
+		// Check that the client sent a token it was given.
+		if !fs.authorized(r) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -830,6 +883,20 @@ func (fs *fakeServer) handler(tb testing.TB) http.Handler {
 	})
 
 	return mux
+}
+
+// authorized reports whether r holds a token that the server gave and
+// that has not expired.
+func (fs *fakeServer) authorized(r *http.Request) bool {
+	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		return false
+	}
+	if fs.tokenTTL <= 0 {
+		return tok == "test-token"
+	}
+	exp, ok := fs.expiry.Load(tok)
+	return ok && time.Now().Before(exp.(time.Time))
 }
 
 // writeFailure writes a response with the given status code, and with
