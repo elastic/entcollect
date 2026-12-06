@@ -195,7 +195,7 @@ func (p *Provider) FullSync(ctx context.Context, store entcollect.Store, pub ent
 				if ctx.Err() != nil {
 					return fmt.Errorf("entraid: ownership of device %s: %w", d.id, err)
 				}
-				recordOwnershipFailure(log, &skipped, d.id, err)
+				recordOwnershipFailure(log, &skipped, d, now, err)
 			}
 		}
 		if err := pub(ctx, entcollect.Document{
@@ -368,7 +368,7 @@ func (p *Provider) IncrementalSync(ctx context.Context, store entcollect.Store, 
 				if ctx.Err() != nil {
 					return fmt.Errorf("entraid: ownership of device %s: %w", d.id, err)
 				}
-				recordOwnershipFailure(log, &skipped, d.id, err)
+				recordOwnershipFailure(log, &skipped, d, now, err)
 			}
 		}
 		if err := pub(ctx, entcollect.Document{
@@ -442,7 +442,7 @@ func (p *Provider) buildGraph(ctx context.Context, gc *graphClient, skipped *ski
 			// is not reported as incomplete.
 			gc.log.Warn("group not found, it may be new and not yet replicated, skipping group", slog.String("group", g.ID), slog.String("displayName", g.DisplayName))
 			continue
-		case errors.Is(err, errNotFound) && now.Sub(g.CreatedDateTime) < recentGroupAge:
+		case errors.Is(err, errNotFound) && now.Sub(g.CreatedDateTime) < replicationWindow:
 			// Graph returns 404 for a new group until it has
 			// replicated, as it does for a deleted group.
 			gc.log.Warn("group not found, it may be new and not yet replicated, skipping group", slog.String("group", g.ID), slog.String("displayName", g.DisplayName), slog.Time("created", g.CreatedDateTime))
@@ -464,10 +464,10 @@ func (p *Provider) buildGraph(ctx context.Context, gc *graphClient, skipped *ski
 	return mg, nil
 }
 
-// recentGroupAge is how long after a group is created a 404 for it may
-// mean it has not replicated yet. Replication normally takes seconds to
-// minutes.
-const recentGroupAge = time.Hour
+// replicationWindow is how long after a group is created, or a device is
+// registered, a 404 for it may mean that it has not replicated yet.
+// Replication normally takes seconds to minutes.
+const replicationWindow = time.Hour
 
 // skippedData records data that could not be collected although it may
 // still exist: groups left out of the membership graph, and failed
@@ -537,16 +537,25 @@ func (p *Provider) enrichDeviceOwnership(ctx context.Context, gc *graphClient, d
 	return nil
 }
 
-// recordOwnershipFailure logs a failure to enrich device deviceID with its
-// owners and users, and records it in skipped. A 404 means the device was
-// deleted after it was listed, so it is not recorded.
-func recordOwnershipFailure(log *slog.Logger, skipped *skippedData, deviceID string, err error) {
-	if errors.Is(err, errNotFound) {
-		log.Info("device deleted during sync, skipping ownership enrichment", "device", deviceID)
-		return
+// recordOwnershipFailure logs a failure to enrich device d with its owners
+// and users, and records it in skipped. A 404 may mean that the device was
+// deleted after it was listed, or that it was registered recently and has
+// not replicated; only the second is recorded. A 404 for a device with no
+// known registration time is not recorded, because most such devices were
+// deleted.
+func recordOwnershipFailure(log *slog.Logger, skipped *skippedData, d deviceEntry, now time.Time, err error) {
+	switch {
+	case !errors.Is(err, errNotFound):
+		log.Warn("device ownership enrichment failed", "device", d.id, "error", err)
+		skipped.add("ownership of device "+d.id, err)
+	case d.registered.IsZero():
+		log.Warn("device not found, it may be new and not yet replicated, skipping ownership enrichment", "device", d.id)
+	case now.Sub(d.registered) < replicationWindow:
+		log.Warn("device not found, it may be new and not yet replicated, skipping ownership enrichment", "device", d.id, "registered", d.registered)
+		skipped.add("ownership of device "+d.id, err)
+	default:
+		log.Info("device deleted during sync, skipping ownership enrichment", "device", d.id)
 	}
-	log.Warn("device ownership enrichment failed", "device", deviceID, "error", err)
-	skipped.add("ownership of device "+deviceID, err)
 }
 
 func loadDeltaLink(store entcollect.Store, key string) (string, error) {

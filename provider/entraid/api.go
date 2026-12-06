@@ -108,6 +108,10 @@ type deviceEntry struct {
 	Fields  map[string]any
 	id      string
 	removed bool
+	// registered is when the device was registered, or zero if
+	// registrationDateTime was not selected or could not be parsed. The
+	// field is also left in Fields.
+	registered time.Time
 }
 
 func (d *deviceEntry) UnmarshalJSON(data []byte) error {
@@ -122,6 +126,9 @@ func (d *deviceEntry) UnmarshalJSON(data []byte) error {
 	if _, ok := raw["@removed"]; ok {
 		d.removed = true
 		delete(raw, "@removed")
+	}
+	if v, ok := raw["registrationDateTime"].(string); ok {
+		d.registered, _ = time.Parse(time.RFC3339, v)
 	}
 	d.Fields = raw
 	return nil

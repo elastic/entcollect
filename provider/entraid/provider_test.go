@@ -1244,6 +1244,28 @@ func rawDevice(id string, fields map[string]any) json.RawMessage {
 	return b
 }
 
+// withoutField returns the JSON objects in msgs with field removed from
+// each. It returns msgs unchanged if one of them is not an object.
+func withoutField(t testing.TB, msgs []json.RawMessage, field string) []json.RawMessage {
+	t.Helper()
+	out := make([]json.RawMessage, len(msgs))
+	for i, m := range msgs {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(m, &obj); err != nil {
+			t.Errorf("unmarshal object: %v", err)
+			return msgs
+		}
+		delete(obj, field)
+		b, err := json.Marshal(obj)
+		if err != nil {
+			t.Errorf("marshal object: %v", err)
+			return msgs
+		}
+		out[i] = b
+	}
+	return out
+}
+
 type testGraphOpts struct {
 	fullUsers    []json.RawMessage
 	deltaUsers   []json.RawMessage
@@ -1317,6 +1339,10 @@ func testGraphMux(t testing.TB, opts testGraphOpts, srvURL *string) *http.ServeM
 		} else {
 			resp.Value = opts.deltaDevices
 			resp.DeltaLink = deltaLink("/v1.0/devices/delta?$deltatoken=incr")
+		}
+		// Graph returns registrationDateTime only if it is selected.
+		if sel := r.URL.Query().Get("$select"); sel != "" && !slices.Contains(strings.Split(sel, ","), "registrationDateTime") {
+			resp.Value = withoutField(t, resp.Value, "registrationDateTime")
 		}
 		err := json.NewEncoder(w).Encode(resp)
 		if err != nil {

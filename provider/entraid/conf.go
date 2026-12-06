@@ -52,7 +52,7 @@ var (
 
 	defaultSelectUsers   = []string{"id", "accountEnabled", "userPrincipalName", "mail", "displayName", "givenName", "surname", "jobTitle", "officeLocation", "mobilePhone", "businessPhones"}
 	defaultSelectGroups  = []string{"id", "displayName", "createdDateTime"}
-	defaultSelectDevices = []string{"id", "accountEnabled", "deviceId", "displayName", "operatingSystem", "operatingSystemVersion", "physicalIds", "extensionAttributes", "alternativeSecurityIds"}
+	defaultSelectDevices = []string{"id", "accountEnabled", "deviceId", "displayName", "operatingSystem", "operatingSystemVersion", "physicalIds", "extensionAttributes", "alternativeSecurityIds", "registrationDateTime"}
 )
 
 // DefaultConfig returns a Config with sensible defaults matching the

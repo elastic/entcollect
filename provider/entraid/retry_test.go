@@ -257,19 +257,28 @@ func TestTokenSource_Retry(t *testing.T) {
 
 // TestSync_EnrichmentIncomplete checks that failed MFA, sign-in and device
 // ownership enrichment makes a full or incremental sync incomplete, with
-// the entities still published, and that a device deleted before its
-// ownership is fetched does not make it incomplete.
+// the entities still published. A 404 for a device's owners makes it
+// incomplete only if the device was registered recently, and so may not
+// have replicated; otherwise the device was deleted before its ownership
+// was fetched, which is logged at info level, or its age is unknown,
+// which is logged as a warning.
 func TestSync_EnrichmentIncomplete(t *testing.T) {
+	old := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	notFound := map[string]int{"/v1.0/devices/d1/registeredOwners": http.StatusNotFound}
 	for _, test := range []struct {
 		name           string
 		enrich         []string
 		pathStatus     map[string]int
+		registered     time.Time
 		wantIncomplete bool
+		wantLog        string
 	}{
 		{name: "mfa", enrich: []string{"mfa"}, pathStatus: map[string]int{"/v1.0/reports/authenticationMethods/userRegistrationDetails": http.StatusForbidden}, wantIncomplete: true},
 		{name: "sign_in", enrich: []string{"sign_in_activity"}, pathStatus: map[string]int{"/v1.0/users": http.StatusForbidden}, wantIncomplete: true},
 		{name: "owners", pathStatus: map[string]int{"/v1.0/devices/d1/registeredOwners": http.StatusForbidden}, wantIncomplete: true},
-		{name: "owners_device_deleted", pathStatus: map[string]int{"/v1.0/devices/d1/registeredOwners": http.StatusNotFound}},
+		{name: "owners_device_deleted", pathStatus: notFound, registered: old, wantLog: `level=INFO msg="device deleted during sync, skipping ownership enrichment"`},
+		{name: "owners_device_recent", pathStatus: notFound, registered: time.Now().Add(-5 * time.Minute), wantIncomplete: true, wantLog: `level=WARN msg="device not found, it may be new and not yet replicated, skipping ownership enrichment"`},
+		{name: "owners_device_age_unknown", pathStatus: notFound, wantLog: `level=WARN msg="device not found, it may be new and not yet replicated, skipping ownership enrichment"`},
 		{name: "nothing_failed"},
 	} {
 		for _, full := range []bool{true, false} {
@@ -279,7 +288,11 @@ func TestSync_EnrichmentIncomplete(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				user := rawUser("u1", map[string]any{"displayName": "Alice"})
-				device := rawDevice("d1", map[string]any{"displayName": "host"})
+				fields := map[string]any{"displayName": "host"}
+				if !test.registered.IsZero() {
+					fields["registrationDateTime"] = test.registered.Format(time.RFC3339)
+				}
+				device := rawDevice("d1", fields)
 				srv, cfg := startTestGraph(t, testGraphOpts{
 					fullUsers:    []json.RawMessage{user},
 					fullDevices:  []json.RawMessage{device},
@@ -302,7 +315,8 @@ func TestSync_EnrichmentIncomplete(t *testing.T) {
 					ids = append(ids, doc.ID)
 					return nil
 				}
-				log := slog.New(slog.DiscardHandler)
+				var logs strings.Builder
+				log := slog.New(slog.NewTextHandler(&logs, nil))
 				var err error
 				if full {
 					err = p.FullSync(t.Context(), store, pub, log)
@@ -313,6 +327,12 @@ func TestSync_EnrichmentIncomplete(t *testing.T) {
 				gotIncomplete := errors.As(err, &incomplete)
 				if gotIncomplete != test.wantIncomplete || (err != nil && !gotIncomplete) {
 					t.Errorf("sync error = %v; want incomplete %t", err, test.wantIncomplete)
+				}
+				if test.wantLog != "" && !strings.Contains(logs.String(), test.wantLog) {
+					t.Errorf("log does not contain %s:\n%s", test.wantLog, logs.String())
+				}
+				if strings.Contains(logs.String(), "registered=0001-01-01") {
+					t.Errorf("log reports an unknown registration time as a date:\n%s", logs.String())
 				}
 				if !slices.Contains(ids, "u1") || !slices.Contains(ids, "d1") {
 					t.Errorf("published %v; want u1 and d1", ids)
