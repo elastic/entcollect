@@ -1200,6 +1200,10 @@ func startGraph(tb testing.TB, opts testGraphOpts) (*httptest.Server, Config, *r
 	mux := testGraphMux(tb, opts, &srvURL)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rc.count.Add(1)
+		if code, ok := opts.pathStatus[r.URL.Path]; ok {
+			http.Error(w, http.StatusText(code), code)
+			return
+		}
 		mux.ServeHTTP(w, r)
 	})
 	srv := httptest.NewServer(handler)
@@ -1240,6 +1244,28 @@ func rawDevice(id string, fields map[string]any) json.RawMessage {
 	return b
 }
 
+// withoutField returns the JSON objects in msgs with field removed from
+// each. It returns msgs unchanged if one of them is not an object.
+func withoutField(t testing.TB, msgs []json.RawMessage, field string) []json.RawMessage {
+	t.Helper()
+	out := make([]json.RawMessage, len(msgs))
+	for i, m := range msgs {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(m, &obj); err != nil {
+			t.Errorf("unmarshal object: %v", err)
+			return msgs
+		}
+		delete(obj, field)
+		b, err := json.Marshal(obj)
+		if err != nil {
+			t.Errorf("marshal object: %v", err)
+			return msgs
+		}
+		out[i] = b
+	}
+	return out
+}
+
 type testGraphOpts struct {
 	fullUsers    []json.RawMessage
 	deltaUsers   []json.RawMessage
@@ -1257,6 +1283,8 @@ type testGraphOpts struct {
 	// groupLaterPageStatus holds the status code of the second page of
 	// members for a group. The first page succeeds and links to it.
 	groupLaterPageStatus map[string]int
+	// pathStatus holds the status code of every request for a URL path.
+	pathStatus map[string]int
 
 	deviceOwners map[string][]map[string]any
 	deviceUsers  map[string][]map[string]any
@@ -1311,6 +1339,10 @@ func testGraphMux(t testing.TB, opts testGraphOpts, srvURL *string) *http.ServeM
 		} else {
 			resp.Value = opts.deltaDevices
 			resp.DeltaLink = deltaLink("/v1.0/devices/delta?$deltatoken=incr")
+		}
+		// Graph returns registrationDateTime only if it is selected.
+		if sel := r.URL.Query().Get("$select"); sel != "" && !slices.Contains(strings.Split(sel, ","), "registrationDateTime") {
+			resp.Value = withoutField(t, resp.Value, "registrationDateTime")
 		}
 		err := json.NewEncoder(w).Encode(resp)
 		if err != nil {
