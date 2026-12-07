@@ -5,22 +5,19 @@
 package jamf
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
-)
 
-const (
-	maxRetryAttempts = 5
-	retryBaseDelay   = time.Second
-	retryMaxDelay    = 30 * time.Second
+	"github.com/elastic/entcollect/internal/httpretry"
 )
 
 // Token is a Jamf API bearer token.
@@ -34,12 +31,13 @@ func (t Token) valid(grace time.Duration) bool {
 	return t.Token != "" && !t.Expires.IsZero() && time.Until(t.Expires) > grace
 }
 
-// GetToken obtains a bearer token for the Jamf tenant using basic auth.
-func GetToken(ctx context.Context, client *http.Client, tenant, username, password string) (Token, error) {
+// getToken obtains a bearer token for the Jamf tenant using basic auth.
+// Retried requests are logged to log.
+func getToken(ctx context.Context, client *http.Client, tenant, username, password string, log *slog.Logger) (Token, error) {
 	u := &url.URL{Scheme: "https", Host: tenant, Path: "/api/v1/auth/token"}
 
 	var tok Token
-	err := doWithRetry(ctx, client,
+	err := doWithRetry(ctx, client, log.With("url", u.String()),
 		func(ctx context.Context) (*http.Request, error) {
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), nil)
 			if err != nil {
@@ -116,10 +114,11 @@ type Location struct {
 	Room         *string `json:"room,omitempty"`
 }
 
-// GetComputers returns one page of computers from the Jamf Pro preview API.
-// page is zero-indexed. If pageSize is zero, the server's default page size
-// is used and the page parameter is omitted.
-func GetComputers(ctx context.Context, client *http.Client, tenant string, tok Token, page, pageSize int) (Computers, error) {
+// getComputers returns one page of computers from the Jamf Pro preview API.
+// page is zero-indexed. If pageSize is zero, the page-size parameter is
+// omitted and the server's default page size is used. The token for each
+// attempt is obtained from token. Retried requests are logged to log.
+func getComputers(ctx context.Context, client *http.Client, tenant string, token func(context.Context) (Token, error), page, pageSize int, log *slog.Logger) (Computers, error) {
 	q := url.Values{"page": {strconv.Itoa(page)}}
 	if pageSize > 0 {
 		q.Set("page-size", strconv.Itoa(pageSize))
@@ -127,8 +126,12 @@ func GetComputers(ctx context.Context, client *http.Client, tenant string, tok T
 	u := &url.URL{Scheme: "https", Host: tenant, Path: "/api/preview/computers", RawQuery: q.Encode()}
 
 	var computers Computers
-	err := doWithRetry(ctx, client,
+	err := doWithRetry(ctx, client, log.With("url", u.String()),
 		func(ctx context.Context) (*http.Request, error) {
+			tok, err := token(ctx)
+			if err != nil {
+				return nil, err
+			}
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 			if err != nil {
 				return nil, err
@@ -173,65 +176,54 @@ func GetComputers(ctx context.Context, client *http.Client, tenant string, tok T
 	return computers, err
 }
 
-// doWithRetry executes an HTTP request, retrying on network errors and 5xx
-// responses with exponential backoff. buildReq is called fresh on each
-// attempt. onBody is called with the response body when the server returns
-// HTTP 200; any error it returns is not retried.
-func doWithRetry(ctx context.Context, client *http.Client, buildReq func(context.Context) (*http.Request, error), onBody func([]byte) error) error {
-	var lastErr error
-	for attempt := range maxRetryAttempts {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(retryDelay(attempt)):
-			}
-		}
-
+// doWithRetry executes an HTTP request, retrying transient failures with
+// exponential backoff (see httpretry): transport errors including client
+// timeouts, 5xx and 429 responses, and empty or unreadable bodies.
+// buildReq is called fresh on each attempt. onBody is called with the
+// response body when the server returns HTTP 200; any error it returns is
+// not retried.
+func doWithRetry(ctx context.Context, client *http.Client, log *slog.Logger, buildReq func(context.Context) (*http.Request, error), onBody func([]byte) error) error {
+	resp, err := httpretry.Do(ctx, retryPolicy, log, func(ctx context.Context) (*http.Response, error) {
 		req, err := buildReq(ctx)
 		if err != nil {
-			return err
+			return nil, httpretry.Permanent(err)
 		}
-
-		resp, err := client.Do(req)
-		if err != nil {
-			if isContextErr(err) {
-				return err
-			}
-			lastErr = err
-			continue
-		}
-
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			lastErr = fmt.Errorf("reading response body: %w", err)
-			continue
-		}
-
-		if resp.StatusCode >= 500 {
-			lastErr = fmt.Errorf("server error: HTTP %d", resp.StatusCode)
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("HTTP %d: %s", resp.StatusCode, http.StatusText(resp.StatusCode))
-		}
-
-		return onBody(body)
+		return client.Do(req)
+	})
+	if err != nil {
+		return err
 	}
-	return fmt.Errorf("all %d attempts failed: %w", maxRetryAttempts, lastErr)
+	if resp.StatusCode != http.StatusOK {
+		return responseError(resp.Status, resp.Body)
+	}
+	return onBody(resp.Body)
 }
 
-func retryDelay(attempt int) time.Duration {
-	d := time.Duration(1<<uint(attempt-1)) * retryBaseDelay
-	if d > retryMaxDelay {
-		d = retryMaxDelay
+// responseError returns the error for a response with the given status
+// and body. It holds the Jamf API error the body describes, if there is
+// one, or else the start of the body.
+func responseError(status string, body []byte) error {
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 {
+		return fmt.Errorf("%s: empty response body", status)
 	}
-	return d
+	var e APIError
+	if err := json.Unmarshal(body, &e); err == nil && len(e.Errors) != 0 {
+		return fmt.Errorf("%s: %w", status, &e)
+	}
+	const limit = 256
+	if len(body) > limit {
+		body = append(body[:limit:limit], "..."...)
+	}
+	return fmt.Errorf("%s: %s", status, body)
 }
 
-func isContextErr(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+// retryPolicy is the retry policy for Jamf API requests. It is a variable
+// so tests can shorten it.
+var retryPolicy = httpretry.Policy{
+	Attempts:  5,
+	BaseDelay: time.Second,
+	MaxDelay:  30 * time.Second,
 }
 
 // APIError is an error returned by the Jamf API.
