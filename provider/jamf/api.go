@@ -178,10 +178,10 @@ func getComputers(ctx context.Context, client *http.Client, tenant string, token
 
 // doWithRetry executes an HTTP request, retrying transient failures with
 // exponential backoff (see httpretry): transport errors including client
-// timeouts, 5xx and 429 responses, and empty or unreadable bodies.
-// buildReq is called fresh on each attempt. onBody is called with the
-// response body when the server returns HTTP 200; any error it returns is
-// not retried.
+// timeouts, 429 responses, 5xx responses other than 501, and empty or
+// unreadable bodies. buildReq is called fresh on each attempt. onBody is
+// called with the response body when the server returns HTTP 200; any
+// error it returns is not retried.
 func doWithRetry(ctx context.Context, client *http.Client, log *slog.Logger, buildReq func(context.Context) (*http.Request, error), onBody func([]byte) error) error {
 	resp, err := httpretry.Do(ctx, retryPolicy, log, func(ctx context.Context) (*http.Response, error) {
 		req, err := buildReq(ctx)

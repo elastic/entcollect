@@ -6,11 +6,12 @@
 // likely to be transient.
 //
 // A request is retried after a transport error, including an HTTP client
-// timeout, after a 429 or 5xx response, after a response whose body cannot
-// be read in full, and after a 2xx response other than 204 with an empty
-// body. It is not retried once the caller's context is done, or after a
-// certificate verification failure or a redirect loop, which cannot
-// succeed on a later attempt.
+// timeout, after a 429 response or a 5xx response other than 501 (Not
+// Implemented), after a response whose body cannot be read in full, and
+// after a 2xx response other than 204 with an empty body. It is not
+// retried once the caller's context is done, or after a certificate
+// verification failure or a redirect loop, which cannot succeed on a later
+// attempt.
 //
 // After a 429 response, Do waits for as long as its Retry-After header
 // asks, or, if the header is missing or gives no wait, as the Policy's
@@ -258,7 +259,11 @@ func classify(resp *http.Response, err error) outcome {
 		return outcome{err: err, unrecoverable: isUnrecoverable(err)}
 	}
 
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+	// 501 (Not Implemented) says the server does not support the request,
+	// so trying again would get the same answer. It is returned like any
+	// other status that is not retried, as retryablehttp's
+	// DefaultRetryPolicy does.
+	if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode != http.StatusNotImplemented) {
 		o := outcome{
 			err:        statusError(resp.Status, readExcerpt(resp)),
 			status:     resp.StatusCode,

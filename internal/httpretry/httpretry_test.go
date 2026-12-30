@@ -104,23 +104,36 @@ func TestDoRetriesClientTimeout(t *testing.T) {
 }
 
 func TestDoReturnsOtherStatuses(t *testing.T) {
-	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = io.WriteString(w, `{"errorCode":"E0000007"}`)
-	}))
-	defer srv.Close()
+	tests := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "not_found", status: http.StatusNotFound, body: `{"errorCode":"E0000007"}`},
+		// A server error, but trying again would get the same answer.
+		{name: "not_implemented", status: http.StatusNotImplemented, body: "not implemented"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
 
-	resp, err := Do(t.Context(), testPolicy, slog.New(slog.DiscardHandler), get(srv.Client(), srv.URL))
-	if err != nil {
-		t.Fatalf("Do: %v", err)
-	}
-	if resp.StatusCode != http.StatusNotFound {
-		t.Errorf("Do status = %d; want 404", resp.StatusCode)
-	}
-	if got := calls.Load(); got != 1 {
-		t.Errorf("server got %d requests; want 1", got)
+			resp, err := Do(t.Context(), testPolicy, slog.New(slog.DiscardHandler), get(srv.Client(), srv.URL))
+			if err != nil {
+				t.Fatalf("Do: %v", err)
+			}
+			if resp.StatusCode != tc.status || string(resp.Body) != tc.body {
+				t.Errorf("Do = %d %q; want %d %q", resp.StatusCode, resp.Body, tc.status, tc.body)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Errorf("server got %d requests; want 1", got)
+			}
+		})
 	}
 }
 

@@ -353,9 +353,10 @@ func (g *graphClient) doJSON(ctx context.Context, reqURL string, budget *httpret
 
 // doRequest performs an authenticated GET, retrying transient failures
 // with exponential backoff (see httpretry): transport errors including
-// client timeouts, 5xx and 429 responses, and empty or unreadable bodies.
-// After a 401 response it gets a new token and tries once more. Retries are
-// limited by budget, if it is not nil. It returns the raw response body.
+// client timeouts, 429 responses, 5xx responses other than 501, and empty
+// or unreadable bodies. After a 401 response it gets a new token and tries
+// once more. Retries are limited by budget, if it is not nil. It returns
+// the raw response body.
 func (g *graphClient) doRequest(ctx context.Context, reqURL string, budget *httpretry.Budget) ([]byte, error) {
 	log := g.log.With("url", reqURL)
 	policy := retryPolicy
